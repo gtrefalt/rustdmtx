@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "dmtx",
+    "dmtx-cli",
+]
+resolver = "2"
