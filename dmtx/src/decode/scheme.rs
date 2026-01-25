@@ -13,7 +13,7 @@ pub fn decode_data_stream(
                                   // Actually, RS decode writes back to `msg.code`.
                                   // We iterate `msg.code`.
 
-    let mut scheme = Scheme::Ascii;
+    let scheme = Scheme::Ascii;
 
     while ptr_idx < end_idx {
         match scheme {

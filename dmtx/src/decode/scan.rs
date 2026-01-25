@@ -145,7 +145,7 @@ impl ScanGrid {
                 (0, self.pixel_count - self.extent - self.extent / 2)
             };
 
-            let mut x_final = self.x_center + x_rel;
+            let x_final = self.x_center + x_rel;
             let mut y_final = self.y_center + y_rel;
 
             // Adjust for skipping center in vertical pass

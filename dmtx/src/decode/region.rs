@@ -47,6 +47,7 @@ pub struct Region {
     // Transform
     pub raw2fit: Matrix3,
     pub fit2raw: Matrix3,
+    pub corners: [PixelLoc; 4],
 }
 
 impl Region {
@@ -64,6 +65,7 @@ impl Region {
 
         let raw2fit = Matrix3::identity(); // Placeholder
         let fit2raw = Matrix3::identity(); // Placeholder
+        let corners = [PixelLoc { x: 0, y: 0 }; 4];
 
         Some(Self {
             size_idx,
@@ -73,8 +75,49 @@ impl Region {
             mapping_cols,
             raw2fit,
             fit2raw,
+            corners,
         })
     }
+    pub fn update_corners(
+        &mut self,
+        p00: PixelLoc,
+        p10: PixelLoc,
+        p01: PixelLoc,
+        p11: PixelLoc,
+    ) -> bool {
+        self.corners[0] = p00;
+        self.corners[1] = p10;
+        self.corners[2] = p11;
+        self.corners[3] = p01;
+
+        // Re-calculate fit2raw based on these corners
+        let v00 = Vector2::new(self.corners[0].x as f64, self.corners[0].y as f64);
+        let v10 = Vector2::new(self.corners[1].x as f64, self.corners[1].y as f64);
+        let v11 = Vector2::new(self.corners[2].x as f64, self.corners[2].y as f64);
+        let v01 = Vector2::new(self.corners[3].x as f64, self.corners[3].y as f64);
+
+        let src_p00 = Vector2::new(0.0, 0.0);
+        let src_p10 = Vector2::new(1.0, 0.0);
+        let src_p11 = Vector2::new(1.0, 1.0);
+        let src_p01 = Vector2::new(0.0, 1.0);
+
+        self.fit2raw = Matrix3::fit(v00, v10, v11, v01, src_p00, src_p10, src_p11, src_p01);
+
+        // TODO: Calculate raw2fit (inverse) if needed
+        true
+    }
+}
+
+pub fn trail_blaze(image: &Image, flow_start: PointFlow, max_steps: i32, sign: i32) -> PointFlow {
+    let mut flow = flow_start;
+    for _ in 0..max_steps {
+        let next = find_strongest_neighbor(image, flow, sign);
+        if next.mag == 0 {
+            break;
+        }
+        flow = next;
+    }
+    flow
 }
 
 pub fn seek_edge(image: &Image, loc: PixelLoc, _edge_thresh: i32) -> Option<PointFlow> {
@@ -178,7 +221,7 @@ fn get_point_flow(image: &Image, channel: usize, loc: PixelLoc, arrive: i32) -> 
     })
 }
 
-fn find_strongest_neighbor(image: &Image, center: PointFlow, sign: i32) -> PointFlow {
+pub fn find_strongest_neighbor(image: &Image, center: PointFlow, sign: i32) -> PointFlow {
     let attempt = if sign < 0 {
         center.depart
     } else {

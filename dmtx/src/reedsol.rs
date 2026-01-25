@@ -288,7 +288,6 @@ impl ReedSolomon {
 
         let mut i_next = 2;
         let mut i = 1;
-        let mut lambda = 0;
 
         loop {
             if dis[i] == 0 {
@@ -315,15 +314,7 @@ impl ReedSolomon {
 
                 // 1st term
                 for j in 0..len_m {
-                    // term = (elp[m][j] * dis[i]) / dis[m]  (in GF log domain)
-                    // C: antilog[(NN - log[dis[m]] + log[dis[i]] + log[elp[m][j]]) % NN]
-                    // This is effectively: elp[m][j] * dis[i] * inv(dis[m]) * x^(i-m) ?
-                    // Wait, the x^(i-m) is the shift in index `j+i-m`.
-
                     if elp_vecs[m][j] != 0 {
-                        // We need a GF division or combined op.
-                        // let's implement `gf_div_mult` or similar.
-                        // res = (a * b) / c
                         let val = gf_mult_div(elp_vecs[m][j], dis[i], dis[m]);
                         elp_vecs[i_next][j + i - m] = val;
                     }
@@ -335,20 +326,24 @@ impl ReedSolomon {
                 }
             }
 
-            lambda = elp_vecs[i_next].len() - 1;
-            if i == error_word_count || i >= lambda + max_correctable {
-                break;
-            }
-
             // Calculate discrepancy dis[iNext]
             let mut dis_tmp = syn[i_next];
-            for j in 1..=lambda {
-                // disTmp += syn[iNext - j] * elp[iNext][j]
+            // The degree of elp_vecs[i_next] is elp_vecs[i_next].len() - 1
+            let current_elp_degree = elp_vecs[i_next].len() - 1;
+
+            for j in 1..=current_elp_degree {
                 if i_next >= j && (i_next - j) < syn.len() {
                     dis_tmp = gf_add(dis_tmp, gf_mult(syn[i_next - j], elp_vecs[i_next][j]));
                 }
             }
             dis.push(dis_tmp);
+
+            // The condition uses the degree of the *current* polynomial (elp_vecs[i])
+            let lambda_for_condition = elp_vecs[i].len() - 1;
+
+            if i == error_word_count || i >= lambda_for_condition + max_correctable {
+                break;
+            }
 
             i = i_next;
             i_next += 1;
@@ -363,19 +358,15 @@ impl ReedSolomon {
             elp_out[idx] = *val;
         }
 
-        lambda <= max_correctable
+        let final_lambda = final_elp.len() - 1;
+        final_lambda <= max_correctable
     }
 
     fn find_error_locations(loc: &mut Vec<u8>, elp: &[u8]) -> bool {
         // Chien Search
         // Degree of ELP is lambda (highest index with non-zero).
         // `elp` passed here is fixed size array, we need to find actual length/degree.
-        let mut lambda = 0;
-        for (i, &val) in elp.iter().enumerate() {
-            if val != 0 {
-                lambda = i;
-            }
-        }
+        let lambda = elp.iter().rposition(|&x| x != 0).unwrap_or(0);
 
         let mut reg = vec![0u8; lambda + 1];
         // Copy elp to reg
@@ -404,12 +395,7 @@ impl ReedSolomon {
     }
 
     fn repair_errors(rec: &mut Vec<u8>, loc: &[u8], elp: &[u8], syn: &[u8]) -> Result<(), ()> {
-        let mut lambda = 0;
-        for (i, &val) in elp.iter().enumerate() {
-            if val != 0 {
-                lambda = i;
-            }
-        }
+        let lambda = elp.iter().rposition(|&x| x != 0).unwrap_or(0);
 
         // Form polynomial z(x) = S(x) * sigma(x) mod x^(2t)
         // Actually just need first lambda terms

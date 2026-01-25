@@ -1,9 +1,7 @@
 use clap::Parser;
 use dmtx::decode::Decoder;
 use dmtx::image::{Image, ImagePacking};
-use image::GenericImageView;
 use std::path::PathBuf;
-use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -44,9 +42,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Since full detection isn't implemented, this will likely return None or loop.
     // We added a "visited" check so it won't infinite loop on the same pixel.
 
-    if let Some(region) = decoder.get_next_region(timeout) {
+    if let Some(mut region) = decoder.get_next_region(timeout) {
         println!("Found region: {:?}", region);
-        // TODO: Decode message from region
+
+        if let Some(msg) = decoder.decode_matrix_region(&mut region) {
+            match std::str::from_utf8(&msg.output) {
+                Ok(s) => println!("Decoded message: {}", s),
+                Err(_) => println!("Decoded message (bytes): {:?}", msg.output),
+            }
+        } else {
+            println!("Failed to decode message from region");
+        }
     } else {
         println!("No barcode found (Detection logic is partial)");
     }
