@@ -83,6 +83,54 @@ impl Encoder {
         img.data.fill(255);
 
         // Draw modules
+        println!("DEBUG: Barcode Geometry:");
+        println!("  Margin: {}", self.margin_size);
+        println!("  Module Size: {}", self.module_size);
+        println!("  Symbol Rows: {}", symbol_rows);
+        println!("  Symbol Cols: {}", symbol_cols);
+
+        let p00_x = self.margin_size;
+        let p00_y = self.margin_size;
+        let p10_x = self.margin_size + symbol_cols * self.module_size; // Wait, p10 is (MaxCol, 0)? No.
+                                                                       // Let's define corners in Image Pixel Coords (0,0 is Top-Left usually in output png).
+                                                                       // My Image struct uses 0,0 Bottom-Left logic internally?
+                                                                       // "r=0 is bottom".
+                                                                       // "px_y_start = margin + r * module_size".
+                                                                       // So r=0 -> y=margin.
+                                                                       // If Image logic is Bottom-Up.
+
+        // p00 (Bottom-Left of symbol): r=0, c=0.
+        // x = margin. y = margin.
+
+        // p10 (Bottom-Right of symbol?): r=0, c=cols.
+        // x = margin + cols*mod. y = margin.
+
+        // p01 (Top-Left of symbol?): r=rows, c=0.
+        // x = margin. y = margin + rows*mod.
+
+        // p11 (Top-Right):
+        // x = margin + cols*mod. y = margin + rows*mod.
+
+        println!(
+            "  p00 (Bottom-Left Logical): ({}, {})",
+            self.margin_size, self.margin_size
+        );
+        println!(
+            "  p10 (Bottom-Right Logical): ({}, {})",
+            self.margin_size + symbol_cols * self.module_size,
+            self.margin_size
+        );
+        println!(
+            "  p01 (Top-Left Logical): ({}, {})",
+            self.margin_size,
+            self.margin_size + symbol_rows * self.module_size
+        );
+        println!(
+            "  p11 (Top-Right Logical): ({}, {})",
+            self.margin_size + symbol_cols * self.module_size,
+            self.margin_size + symbol_rows * self.module_size
+        );
+
         for r in 0..symbol_rows {
             for c in 0..symbol_cols {
                 let status = get_symbol_module_status(msg, size, r, c);
