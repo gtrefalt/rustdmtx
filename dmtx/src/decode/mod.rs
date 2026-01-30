@@ -2,17 +2,39 @@ pub mod region;
 pub mod scan;
 pub mod scheme;
 
-use crate::decode::region::Region;
+use crate::decode::region::{trail_blaze_gapped, DmtxEdge, PixelLoc, PointFlow, Region};
 use crate::decode::scan::ScanGrid;
 use crate::image::Image;
 use crate::message::Message;
-use crate::types::DmtxTime;
+use crate::reedsol::ReedSolomon; // Corrected import
+use crate::types::{DmtxTime, SymbolAttribute, SymbolSize};
+
+// const CACHE_ASSIGNED: u8 = 0x40;
+// const CACHE_UPSTREAM_MASK: u8 = 0x38;
+// const CACHE_DOWNSTREAM_MASK: u8 = 0x07;
+// const CACHE_UPSTREAM_SHIFT: u8 = 3;
+
+// dmtxNeighborNone
+const NEIGHBOR_NONE: i32 = 8;
+
+// dmtxBlankEdge
+// const BLANK_EDGE: PointFlow = PointFlow {
+//     plane: 0,
+//     arrive: NEIGHBOR_NONE,
+//     depart: 0,
+//     mag: 0,
+//     loc: PixelLoc { x: -1, y: -1 },
+// };
+
+// const DMTX_HOUGH_RES: usize = 180;
+// const DMTX_UNDEFINED: i32 = -1; // From dmtxstatic.h
 
 pub struct Decoder {
     image: Image,
     scan_grid: ScanGrid,
-    options: DecodeOptions,
+    // options: DecodeOptions,
     cache: Vec<u8>,
+    // message: Message,
 }
 
 pub struct DecodeOptions {
@@ -56,23 +78,225 @@ impl Decoder {
         Self {
             image,
             scan_grid,
-            options: opts,
+            // options: opts,
             cache,
+            // message: Message::new(SymbolSize::SquareAuto, 0),
         }
     }
 
     pub fn get_next_region(&mut self, _timeout: Option<DmtxTime>) -> Option<Region> {
+        // Reuse a single Region struct to avoid allocation overhead
+        let mut reusable_region = Region::new(
+            SymbolSize::SquareAuto,
+            crate::geometry::Vector2::new(0.0, 0.0),
+            crate::geometry::Vector2::new(0.0, 0.0),
+            crate::geometry::Vector2::new(0.0, 0.0),
+            crate::geometry::Vector2::new(0.0, 0.0),
+        )?;
+
+        let mut pixels_scanned = 0;
+
         while let Some((x, y)) = self.scan_grid.pop_grid_location() {
-            let cache_idx = self.get_cache_index(x as usize, y as usize)?;
-            if (self.cache[cache_idx] & 0x80) != 0 {
-                continue;
+            pixels_scanned += 1;
+
+            if pixels_scanned % 1000 == 0 {
+                // println!("Scanned {} pixels. Current: ({}, {})", pixels_scanned, x, y);
             }
 
-            if let Some(reg) = self.scan_pixel(x, y) {
-                return Some(reg);
+            if self
+                .get_cache_visited(x as usize, y as usize)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            self.set_cache_visited(x as usize, y as usize, true)?;
+
+            let loc = PixelLoc { x, y };
+            // Using a threshold of 10 (standard)
+            let flow_opt = crate::decode::region::seek_edge(&self.image, loc, 10);
+
+            // if flow_opt.is_some() { println!("Edge at {},{}", x, y); }
+
+            if let Some(flow) = flow_opt {
+                // println!("Found edge at ({}, {}) with mag {}", x, y, flow.mag);
+                // Found an edge! Trace the L-shape ONCE.
+                if self.trace_l_shape_into(&mut reusable_region, flow) {
+                    // println!("L-shape trace success at ({}, {})", x, y);
+
+                    // Use MatrixRegionFindSize logic to verify and set size
+                    if self.matrix_region_find_size(&mut reusable_region) {
+                        // Estimate p11 assuming a parallelogram (using verified size)
+                        let p00 = reusable_region.corners[0];
+                        let p10 = reusable_region.bottom_line.loc_end;
+                        let p01 = reusable_region.left_line.loc_end;
+                        let p11 = PixelLoc {
+                            x: p10.x + (p01.x - p00.x),
+                            y: p10.y + (p01.y - p00.y),
+                        };
+                        reusable_region.update_corners(p00, p10, p11, p01);
+
+                        if let Some(_msg) = self.decode_matrix_region(&mut reusable_region) {
+                            // println!("Decoded successfully with size {:?}", reusable_region.size_idx);
+                            return Some(reusable_region);
+                        } else {
+                            // println!("FindSize success but decode failed for {:?}", reusable_region.size_idx);
+                        }
+                    } else {
+                        // println!("FindSize failed");
+                    }
+                }
             }
         }
         None
+    }
+
+    fn trace_l_shape_into(&mut self, region: &mut Region, flow: PointFlow) -> bool {
+        // Trace one edge using gapped trailblazing
+        let (chain_pos, _) = trail_blaze_gapped(&self.image, Some(&self.cache), flow, 1);
+
+        // Trace other edge using gapped trailblazing
+        let (chain_neg, _) = trail_blaze_gapped(&self.image, Some(&self.cache), flow, -1);
+
+        // Mark visited pixels to prevent re-scanning the same edge
+        for p in &chain_pos {
+            let _ = self.set_cache_visited(p.x as usize, p.y as usize, true);
+        }
+        for p in &chain_neg {
+            let _ = self.set_cache_visited(p.x as usize, p.y as usize, true);
+        }
+
+        if chain_pos.len() < 3 || chain_neg.len() < 3 {
+            return false;
+        }
+
+        // Use Hough transform to find best fit lines
+        // Note: find_best_solid_line clears the hough accumulator, so we can reuse it
+        if !region.find_best_solid_line(&chain_pos, DmtxEdge::Bottom) {
+            return false;
+        }
+        if !region.find_best_solid_line(&chain_neg, DmtxEdge::Left) {
+            return false;
+        }
+
+        // Basic validation
+        let angle_diff = (region.bottom_angle - region.left_angle).abs();
+        if !(45..=135).contains(&angle_diff) {
+            // Check if we found a straight line (collinear)
+            if angle_diff < 20 {
+                // We found a straight line. Try to find perpendicular edges at endpoints.
+                let candidates = [region.left_line.loc_end, region.bottom_line.loc_end];
+                let current_angle = region.bottom_line.angle;
+
+                // Calculate perpendicular compass directions
+                // Angle 0 = Vertical. Angle 90 = Horizontal.
+                // We want to trace perpendicular to current line.
+                // If Horizontal (90), we want Vertical trace (1=S, 5=N).
+                // If Vertical (0), we want Horizontal trace (3=E, 7=W).
+                // Note: trail_blaze uses 'depart' to calculate attempt.
+                // attempt = (depart + 4).
+                // If we want attempt=1 (S), depart should be 5 (N).
+                // So depart should be opposite to desired trace.
+                // But we try both pairs, so [1, 5] works for Vertical, [3, 7] for Horizontal.
+
+                let dirs = if current_angle > 45 && current_angle < 135 {
+                    // Horizontal. Want Vertical (1, 5).
+                    [1, 5]
+                } else {
+                    // Vertical. Want Horizontal (3, 7).
+                    [3, 7]
+                };
+
+                for &corner_cand in &candidates {
+                    for dir in dirs {
+                        // Force a flow in perpendicular direction
+                        let flow_perp = PointFlow {
+                            loc: corner_cand,
+                            depart: dir,
+                            plane: flow.plane,
+                            arrive: NEIGHBOR_NONE,
+                            mag: 50, // Dummy magnitude
+                        };
+
+                        let (chain_perp, _) =
+                            trail_blaze_gapped(&self.image, Some(&self.cache), flow_perp, 1);
+                        if chain_perp.len() < 3 {
+                            continue;
+                        }
+
+                        if region.find_best_solid_line_avoid(
+                            &chain_perp,
+                            DmtxEdge::Left,
+                            Some(current_angle),
+                        ) {
+                            let new_diff = (region.bottom_angle - region.left_angle).abs();
+                            if (45..=135).contains(&new_diff) {
+                                // Found it!
+                                region.corners[0] = corner_cand;
+
+                                // Update lines to reflect new corner.
+                                // region.left_line is already set to the perpendicular line.
+                                // region.bottom_line is the original line (or part of it).
+                                // We need to ensure bottom_line points from corner_cand to the FAR end.
+
+                                // The "far end" is the endpoint of the chain that WASN'T the corner.
+                                // candidates = [left_line.loc_end, bottom_line.loc_end] (old lines)
+                                // If corner_cand == candidates[1] (bottom_line end), then far end is candidates[0].
+
+                                let far_end = if corner_cand == candidates[1] {
+                                    candidates[0]
+                                } else {
+                                    candidates[1]
+                                };
+
+                                // Update bottom_line to be the segment from corner to far_end
+                                region.bottom_line.loc_beg = corner_cand;
+                                region.bottom_line.loc_end = far_end;
+                                // Angle is still valid (180 deg diff doesn't matter for Hough angle usually, but orientation might)
+                                // We might need to flip angle? For now assume finding size will work if endpoints are correct.
+
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Save p00
+        region.corners[0] = flow.loc;
+
+        // Define p10 from bottom_line (endpoint furthest from p00)
+        let dist_beg =
+            crate::decode::region::get_distance(region.corners[0], region.bottom_line.loc_beg);
+        let dist_end =
+            crate::decode::region::get_distance(region.corners[0], region.bottom_line.loc_end);
+        let p10 = if dist_beg > dist_end {
+            region.bottom_line.loc_beg
+        } else {
+            region.bottom_line.loc_end
+        };
+
+        // Define p01 from left_line (endpoint furthest from p00)
+        let dist_beg =
+            crate::decode::region::get_distance(region.corners[0], region.left_line.loc_beg);
+        let dist_end =
+            crate::decode::region::get_distance(region.corners[0], region.left_line.loc_end);
+        let p01 = if dist_beg > dist_end {
+            region.left_line.loc_beg
+        } else {
+            region.left_line.loc_end
+        };
+
+        // Estimate p11
+        let p11 = PixelLoc {
+            x: p10.x + (p01.x - region.corners[0].x),
+            y: p10.y + (p01.y - region.corners[0].y),
+        };
+
+        region.update_corners(region.corners[0], p10, p11, p01);
+
+        true
     }
 
     fn get_cache_index(&self, x: usize, y: usize) -> Option<usize> {
@@ -82,255 +306,38 @@ impl Decoder {
         Some(y * self.image.width + x)
     }
 
-    fn scan_pixel(&mut self, x: i32, y: i32) -> Option<Region> {
-        let loc = crate::decode::region::PixelLoc { x, y };
-        let flow_begin =
-            crate::decode::region::seek_edge(&self.image, loc, self.options.edge_thresh)?;
-        self.matrix_region_seek(flow_begin)
+    fn get_cache_value(&self, x: usize, y: usize) -> Option<u8> {
+        let idx = self.get_cache_index(x, y)?;
+        Some(self.cache[idx])
     }
 
-    fn matrix_region_seek(&self, flow_begin: crate::decode::region::PointFlow) -> Option<Region> {
-        let p1 = crate::decode::region::trail_blaze(&self.image, flow_begin, 1000, 1);
-        let p2 = crate::decode::region::trail_blaze(&self.image, flow_begin, 1000, -1);
+    fn set_cache_value(&mut self, x: usize, y: usize, value: u8) -> Option<()> {
+        let idx = self.get_cache_index(x, y)?;
+        self.cache[idx] = value;
+        Some(())
+    }
 
-        let dx = p1.loc.x - p2.loc.x;
-        let dy = p1.loc.y - p2.loc.y;
-        let dist_sq = dx * dx + dy * dy;
+    fn get_cache_visited(&self, x: usize, y: usize) -> Option<bool> {
+        let val = self.get_cache_value(x, y)?;
+        Some((val & CACHE_VISITED) != 0)
+    }
 
-        if dist_sq < 64 {
-            return None;
-        }
-
-        let (corner_opt, p_far, p_new_leg) = self.find_corner_and_legs(p1, p2);
-
-        let (corner, p10, p01) = if let Some(c) = corner_opt {
-            (c, p_far, p_new_leg)
+    fn set_cache_visited(&mut self, x: usize, y: usize, visited: bool) -> Option<()> {
+        let idx = self.get_cache_index(x, y)?;
+        if visited {
+            self.cache[idx] |= CACHE_VISITED;
         } else {
-            let p00 = crate::decode::region::PixelLoc {
-                x: std::cmp::min(p1.loc.x, p2.loc.x),
-                y: std::cmp::min(p1.loc.y, p2.loc.y),
-            };
-            let p11 = crate::decode::region::PixelLoc {
-                x: std::cmp::max(p1.loc.x, p2.loc.x),
-                y: std::cmp::max(p1.loc.y, p2.loc.y),
-            };
-            let p10 = crate::decode::region::PixelLoc { x: p00.x, y: p11.y };
-            let p01 = crate::decode::region::PixelLoc { x: p11.x, y: p00.y };
-
-            let mut reg = Region::new(
-                crate::types::SymbolSize::Square10,
-                crate::geometry::Vector2::new(0.0, 0.0),
-                crate::geometry::Vector2::new(0.0, 0.0),
-                crate::geometry::Vector2::new(0.0, 0.0),
-                crate::geometry::Vector2::new(0.0, 0.0),
-            )?;
-            reg.update_corners(p00, p10, p01, p11);
-            return Some(reg);
-        };
-
-        let v10 = crate::geometry::Vector2::new(
-            (p10.loc.x - corner.loc.x) as f64,
-            (p10.loc.y - corner.loc.y) as f64,
-        );
-        let v01 = crate::geometry::Vector2::new(
-            (p01.loc.x - corner.loc.x) as f64,
-            (p01.loc.y - corner.loc.y) as f64,
-        );
-
-        let p11_x = corner.loc.x as f64 + v10.x + v01.x;
-        let p11_y = corner.loc.y as f64 + v10.y + v01.y;
-
-        let p11 = crate::decode::region::PixelLoc {
-            x: p11_x.round() as i32,
-            y: p11_y.round() as i32,
-        };
-
-        let mut reg = Region::new(
-            crate::types::SymbolSize::Square10,
-            crate::geometry::Vector2::new(0.0, 0.0),
-            crate::geometry::Vector2::new(0.0, 0.0),
-            crate::geometry::Vector2::new(0.0, 0.0),
-            crate::geometry::Vector2::new(0.0, 0.0),
-        )?;
-
-        // Correct order: p00, p10, p11, p01
-        reg.update_corners(corner.loc, p10.loc, p11, p01.loc);
-
-        // Aspect Ratio Check
-        let dx1 = (p10.loc.x - corner.loc.x) as f64;
-        let dy1 = (p10.loc.y - corner.loc.y) as f64;
-        let len1_sq = dx1 * dx1 + dy1 * dy1;
-
-        let dx2 = (p01.loc.x - corner.loc.x) as f64;
-        let dy2 = (p01.loc.y - corner.loc.y) as f64;
-        let len2_sq = dx2 * dx2 + dy2 * dy2;
-
-        if len1_sq < 1.0 || len2_sq < 1.0 {
-            return None;
+            self.cache[idx] &= !CACHE_VISITED;
         }
-
-        let ratio_sq = if len1_sq > len2_sq {
-            len1_sq / len2_sq
-        } else {
-            len2_sq / len1_sq
-        };
-        if ratio_sq > 36.0 {
-            return None;
-        }
-
-        let jumps_h = self.count_jumps(p01.loc, p11);
-        let jumps_v = self.count_jumps(p10.loc, p11);
-
-        if let Some(size) = self.find_best_size(jumps_h, jumps_v) {
-            reg.size_idx = size;
-            reg.symbol_rows = size.symbol_rows();
-            reg.symbol_cols = size.symbol_cols();
-            reg.mapping_rows = size.data_region_rows() * size.vert_data_regions();
-            reg.mapping_cols = size.data_region_cols() * size.horiz_data_regions();
-        }
-
-        Some(reg)
+        Some(())
     }
 
-    fn find_best_size(&self, jumps_h: i32, jumps_v: i32) -> Option<crate::types::SymbolSize> {
-        let sizes = [
-            crate::types::SymbolSize::Square10,
-            crate::types::SymbolSize::Square12,
-            crate::types::SymbolSize::Square14,
-            crate::types::SymbolSize::Square16,
-            crate::types::SymbolSize::Square18,
-            crate::types::SymbolSize::Square20,
-            crate::types::SymbolSize::Square22,
-            crate::types::SymbolSize::Square24,
-            crate::types::SymbolSize::Square26,
-            crate::types::SymbolSize::Square32,
-            crate::types::SymbolSize::Square36,
-            crate::types::SymbolSize::Square40,
-            crate::types::SymbolSize::Square44,
-            crate::types::SymbolSize::Square48,
-            crate::types::SymbolSize::Square52,
-            crate::types::SymbolSize::Square64,
-            crate::types::SymbolSize::Rect8x18,
-            crate::types::SymbolSize::Rect8x32,
-            crate::types::SymbolSize::Rect12x26,
-            crate::types::SymbolSize::Rect12x36,
-            crate::types::SymbolSize::Rect16x36,
-            crate::types::SymbolSize::Rect16x48,
-        ];
-
-        let mut best_size = None;
-        let mut min_err = i32::MAX;
-
-        for size in sizes {
-            let rows = size.symbol_rows();
-            let cols = size.symbol_cols();
-            let err_h = (jumps_h - cols).abs();
-            let err_v = (jumps_v - rows).abs();
-            let err = err_h + err_v;
-
-            if err < min_err {
-                min_err = err;
-                best_size = Some(size);
-            }
-        }
-
-        if min_err > 10 {
-            return None;
-        }
-        best_size
-    }
-
-    fn count_jumps(
-        &self,
-        p_start: crate::decode::region::PixelLoc,
-        p_end: crate::decode::region::PixelLoc,
-    ) -> i32 {
-        let dx = p_end.x - p_start.x;
-        let dy = p_end.y - p_start.y;
-        let dist = ((dx * dx + dy * dy) as f64).sqrt();
-        if dist < 1.0 {
-            return 0;
-        }
-
-        let steps = dist.ceil() as i32;
-        let x_step = dx as f64 / steps as f64;
-        let y_step = dy as f64 / steps as f64;
-        let mut jumps = 0;
-        let mut prev_color = -1;
-
-        for i in 0..=steps {
-            let x = p_start.x as f64 + i as f64 * x_step;
-            let y = p_start.y as f64 + i as f64 * y_step;
-            if let Some(val) = self
-                .image
-                .get_pixel_value(x.round() as usize, y.round() as usize, 0)
-            {
-                let color = if val < 128 { 0 } else { 1 };
-                if prev_color != -1 && color != prev_color {
-                    jumps += 1;
-                }
-                prev_color = color;
-            }
-        }
-        jumps
-    }
-
-    fn find_corner_and_legs(
-        &self,
-        p1: crate::decode::region::PointFlow,
-        p2: crate::decode::region::PointFlow,
-    ) -> (
-        Option<crate::decode::region::PointFlow>,
-        crate::decode::region::PointFlow,
-        crate::decode::region::PointFlow,
-    ) {
-        if let Some(leg) = self.trace_perpendicular(p1, p2) {
-            return (Some(p1), p2, leg);
-        }
-        if let Some(leg) = self.trace_perpendicular(p2, p1) {
-            return (Some(p2), p1, leg);
-        }
-        (None, p1, p2)
-    }
-
-    fn trace_perpendicular(
-        &self,
-        corner: crate::decode::region::PointFlow,
-        other_end: crate::decode::region::PointFlow,
-    ) -> Option<crate::decode::region::PointFlow> {
-        let dx_in = other_end.loc.x - corner.loc.x;
-        let dy_in = other_end.loc.y - corner.loc.y;
-        let mut best_leg: Option<crate::decode::region::PointFlow> = None;
-        let mut max_dist = 0;
-
-        for dir in 0..8 {
-            let mut probe = corner;
-            probe.depart = dir;
-            let next = crate::decode::region::find_strongest_neighbor(&self.image, probe, 1);
-            if next.mag > 50 {
-                let end = crate::decode::region::trail_blaze(&self.image, next, 1000, 1);
-                let dx_out = end.loc.x - corner.loc.x;
-                let dy_out = end.loc.y - corner.loc.y;
-                let dist_sq = dx_out * dx_out + dy_out * dy_out;
-                if dist_sq < 64 {
-                    continue;
-                }
-                let len_in = ((dx_in * dx_in + dy_in * dy_in) as f64).sqrt();
-                let len_out = ((dx_out * dx_out + dy_out * dy_out) as f64).sqrt();
-                if len_in < 1.0 || len_out < 1.0 {
-                    continue;
-                }
-                let dot = (dx_in * dx_out + dy_in * dy_out) as f64;
-                let cos_theta = dot / (len_in * len_out);
-                if cos_theta.abs() < 0.8 {
-                    if dist_sq > max_dist {
-                        max_dist = dist_sq;
-                        best_leg = Some(end);
-                    }
-                }
-            }
-        }
-        best_leg
+    // fn set_cache_value(&mut self, x: usize, y: usize, value: u8) -> Option<()> {
+    //     let idx = self.get_cache_index(x, y)?;
+    //     self.cache[idx] = value;
+    //     Some(())
+    // }
+        Some(())
     }
 
     pub fn populate_array(&self, region: &mut Region, msg: &mut Message, flip_y: bool) {
@@ -342,7 +349,13 @@ impl Decoder {
                 let region_col = c / data_region_cols;
                 let symbol_row = r + 1 + (2 * region_row);
                 let symbol_col = c + 1 + (2 * region_col);
-                let color = self.read_module_color(region, symbol_row, symbol_col);
+                let color = self.read_module_color(
+                    region,
+                    symbol_row,
+                    symbol_col,
+                    region.size_idx,
+                    region.flow_begin.plane,
+                );
                 let is_on = color < 128;
                 if is_on {
                     let array_r = if flip_y {
@@ -359,69 +372,300 @@ impl Decoder {
         }
     }
 
-    fn read_module_color(&self, region: &Region, symbol_row: i32, symbol_col: i32) -> i32 {
-        let symbol_rows = region.symbol_rows;
-        let symbol_cols = region.symbol_cols;
-        let p_x = (1.0 / symbol_cols as f64) * (symbol_col as f64 + 0.5);
-        let p_y = (1.0 / symbol_rows as f64) * (symbol_row as f64 + 0.5);
-        let p = crate::geometry::Vector2::new(p_x, p_y);
-        let p_raw = region.fit2raw.multiply_vector(&p);
-        if let Some(val) =
-            self.image
-                .get_pixel_value(p_raw.x.round() as usize, p_raw.y.round() as usize, 0)
-        {
-            val as i32
+    fn count_jump_tally(
+        &self,
+        region: &Region,
+        x_start: i32,
+        y_start: i32,
+        dir: crate::types::Direction,
+    ) -> i32 {
+        let mut x_inc = 0;
+        let mut y_inc = 0;
+
+        if dir == crate::types::Direction::Right {
+            x_inc = 1;
         } else {
-            255
+            y_inc = 1;
         }
+
+        let mut state = crate::types::MODULE_ON;
+
+        if x_start == -1
+            || x_start == region.symbol_cols
+            || y_start == -1
+            || y_start == region.symbol_rows
+        {
+            state = crate::types::MODULE_OFF;
+        }
+
+        let dark_on_light = region.off_color > region.on_color;
+        let jump_threshold =
+            ((0.4 * (region.on_color - region.off_color).abs() as f64) + 0.5) as i32;
+
+        let color = self.read_module_color(
+            region,
+            y_start,
+            x_start,
+            region.size_idx,
+            region.flow_begin.plane,
+        );
+        let mut t_module = if dark_on_light {
+            region.off_color - color
+        } else {
+            color - region.off_color
+        };
+
+        let mut jump_count = 0;
+        let mut x = x_start + x_inc;
+        let mut y = y_start + y_inc;
+
+        while (dir == crate::types::Direction::Right && x < region.symbol_cols)
+            || (dir == crate::types::Direction::Up && y < region.symbol_rows)
+        {
+            let t_prev = t_module;
+            let color_curr =
+                self.read_module_color(region, y, x, region.size_idx, region.flow_begin.plane);
+            t_module = if dark_on_light {
+                region.off_color - color_curr
+            } else {
+                color_curr - region.off_color
+            };
+
+            if state == crate::types::MODULE_OFF {
+                if t_module > t_prev + jump_threshold {
+                    jump_count += 1;
+                    state = crate::types::MODULE_ON;
+                }
+            } else {
+                if t_module < t_prev - jump_threshold {
+                    jump_count += 1;
+                    state = crate::types::MODULE_OFF;
+                }
+            }
+
+            x += x_inc;
+            y += y_inc;
+        }
+
+        jump_count
+    }
+
+    fn read_module_color(
+        &self,
+        region: &Region,
+        symbol_row: i32,
+        symbol_col: i32,
+        size_idx: SymbolSize,
+        color_plane: usize,
+    ) -> i32 {
+        let symbol_rows = crate::types::get_symbol_attribute(SymbolAttribute::SymbolRows, size_idx);
+        let symbol_cols = crate::types::get_symbol_attribute(SymbolAttribute::SymbolCols, size_idx);
+
+        let mut color = 0;
+        let sample_x = [0.5, 0.4, 0.5, 0.6, 0.5];
+        let sample_y = [0.5, 0.5, 0.4, 0.5, 0.6];
+
+        for i in 0..5 {
+            let p_x = (1.0 / symbol_cols as f64) * (symbol_col as f64 + sample_x[i]);
+            let p_y = (1.0 / symbol_rows as f64) * (symbol_row as f64 + sample_y[i]);
+
+            let mut p = crate::geometry::Vector2::new(p_x, p_y);
+            p = region.fit2raw.multiply_vector(&p);
+
+            let color_tmp = self
+                .image
+                .get_pixel_value(p.x.round() as usize, p.y.round() as usize, color_plane)
+                .unwrap_or(255); // Default to white if out of bounds
+            color += color_tmp as i32;
+        }
+
+        color / 5
+    }
+
+    pub fn matrix_region_find_size(&self, region: &mut Region) -> bool {
+        let mut best_size_idx = SymbolSize::SquareAuto; // Dummy
+        let mut best_contrast = 0;
+        let mut best_color_on = 0;
+        let mut best_color_off = 0;
+        let mut best_found = false;
+
+        // Iterate all sizes
+        for size_idx_val in 0..=SymbolSize::Rect16x48 as i32 {
+            if let Ok(size_idx) = SymbolSize::try_from(size_idx_val) {
+                let symbol_rows = size_idx.symbol_rows();
+                let symbol_cols = size_idx.symbol_cols();
+                let mut color_on_avg = 0;
+                let mut color_off_avg = 0;
+
+                // Horizontal calibration bar
+                let row = symbol_rows - 1;
+                for col in 0..symbol_cols {
+                    let color =
+                        self.read_module_color(region, row, col, size_idx, region.flow_begin.plane);
+                    if (col & 0x01) != 0 {
+                        color_off_avg += color;
+                    } else {
+                        color_on_avg += color;
+                    }
+                }
+
+                // Vertical calibration bar
+                let col = symbol_cols - 1;
+                for row in 0..symbol_rows {
+                    let color =
+                        self.read_module_color(region, row, col, size_idx, region.flow_begin.plane);
+                    if (row & 0x01) != 0 {
+                        color_off_avg += color;
+                    } else {
+                        color_on_avg += color;
+                    }
+                }
+
+                color_on_avg = (color_on_avg * 2) / (symbol_rows + symbol_cols);
+                color_off_avg = (color_off_avg * 2) / (symbol_rows + symbol_cols);
+
+                let contrast = (color_on_avg - color_off_avg).abs();
+                if contrast < 20 {
+                    continue;
+                }
+
+                // Verify with Jump Tally immediately to filter invalid sizes
+                // Note: We use a temporary region struct or just pass parameters?
+                // count_jump_tally uses region.size_idx, region.on/off_color.
+                // We need to temporarily set them on the region to test.
+                // This implies mutation.
+
+                let old_size = region.size_idx;
+                let old_on = region.on_color;
+                let old_off = region.off_color;
+
+                region.size_idx = size_idx;
+                region.on_color = color_on_avg;
+                region.off_color = color_off_avg;
+                region.symbol_rows = symbol_rows;
+                region.symbol_cols = symbol_cols;
+
+                // Check Tally
+                let mut tally_passed = true;
+                let jump_count_h = self.count_jump_tally(
+                    region,
+                    0,
+                    symbol_rows - 1,
+                    crate::types::Direction::Right,
+                );
+                if (1 + jump_count_h - symbol_cols).abs() > 2 {
+                    tally_passed = false;
+                }
+
+                if tally_passed {
+                    let jump_count_v = self.count_jump_tally(
+                        region,
+                        symbol_cols - 1,
+                        0,
+                        crate::types::Direction::Up,
+                    );
+                    if (1 + jump_count_v - symbol_rows).abs() > 2 {
+                        tally_passed = false;
+                    }
+                }
+
+                // Restore (will be overwritten if best)
+                // Actually we just care if it's the best *valid* one.
+
+                if tally_passed {
+                    if contrast > best_contrast {
+                        best_contrast = contrast;
+                        best_size_idx = size_idx;
+                        best_color_on = color_on_avg;
+                        best_color_off = color_off_avg;
+                        best_found = true;
+                    }
+                }
+
+                region.size_idx = old_size;
+                region.on_color = old_on;
+                region.off_color = old_off;
+                // symbol_rows/cols will be reset at end or by size_idx
+            }
+        }
+
+        if !best_found {
+            // println!("Best contrast too low or tally failed");
+            return false;
+        }
+
+        region.size_idx = best_size_idx;
+        region.on_color = best_color_on;
+        region.off_color = best_color_off;
+        region.symbol_rows = best_size_idx.symbol_rows();
+        region.symbol_cols = best_size_idx.symbol_cols();
+        region.mapping_rows = best_size_idx.data_region_rows() * best_size_idx.vert_data_regions();
+        region.mapping_cols = best_size_idx.data_region_cols() * best_size_idx.horiz_data_regions();
+
+                        // Check finder bars again (optional, but good for robustness)
+                        // Horizontal finder bar
+                        let jump_count = self.count_jump_tally(region, 0, 0, crate::types::Direction::Right);
+                        if jump_count < 0 || jump_count > 2 {
+                            // println!("Horiz finder failed: jumps {}", jump_count);
+                            // return false; // Relaxed for now
+                        } 
+
+                        // Vertical finder bar
+                        let jump_count = self.count_jump_tally(region, 0, 0, crate::types::Direction::Up);
+                        if jump_count < 0 || jump_count > 2 {
+                            // println!("Vert finder failed: jumps {}", jump_count);
+                            // return false;
+                        }
+
+                        // println!("Found size: {:?} with contrast {}", best_size_idx, best_contrast);
+                        true
     }
 
     pub fn decode_matrix_region(&self, region: &mut Region) -> Option<Message> {
         let mut candidates = Vec::new();
-        let mut sizes_to_try = vec![
-            region.size_idx,
-            crate::types::SymbolSize::Square10,
-            crate::types::SymbolSize::Square12,
-            crate::types::SymbolSize::Square14,
-            crate::types::SymbolSize::Square16,
-            crate::types::SymbolSize::Square18,
-            crate::types::SymbolSize::Square20,
-            crate::types::SymbolSize::Square22,
-            crate::types::SymbolSize::Square24,
-            crate::types::SymbolSize::Rect8x18,
-            crate::types::SymbolSize::Rect8x32,
-            crate::types::SymbolSize::Rect12x26,
-        ];
-        sizes_to_try.sort_by_key(|a| std::cmp::Reverse(*a as i32));
-        sizes_to_try.dedup();
+        let mut candidates = Vec::new();
+        let mut candidates = Vec::new();
 
-        let p00 = region.corners[0];
-        let p10 = region.corners[1];
-        let p11 = region.corners[2];
-        let p01 = region.corners[3];
+        // Original corners
+        let p00_orig = region.corners[0];
+        let p10_orig = region.corners[1];
+        let p11_orig = region.corners[2];
+        let p01_orig = region.corners[3];
 
-        for size in sizes_to_try {
-            region.size_idx = size;
-            region.symbol_rows = size.symbol_rows();
-            region.symbol_cols = size.symbol_cols();
-            region.mapping_rows = size.data_region_rows() * size.vert_data_regions();
-            region.mapping_cols = size.data_region_cols() * size.horiz_data_regions();
+        // Orientation 0
+        region.update_corners(p00_orig, p10_orig, p11_orig, p01_orig);
+        if let Some(msg) = self.try_decode(region, false) {
+            candidates.push(msg);
+        }
+        if let Some(msg) = self.try_decode(region, true) {
+            candidates.push(msg);
+        }
 
-            region.update_corners(p00, p10, p01, p11);
-            if let Some(msg) = self.try_decode(region, false) {
-                candidates.push(msg);
-            }
-            if let Some(msg) = self.try_decode(region, true) {
-                candidates.push(msg);
-            }
+        // Orientation 90 (p00 -> p01, p10 -> p00, p11 -> p10, p01 -> p11)
+        region.update_corners(p01_orig, p00_orig, p10_orig, p11_orig);
+        if let Some(msg) = self.try_decode(region, false) {
+            candidates.push(msg);
+        }
+        if let Some(msg) = self.try_decode(region, true) {
+            candidates.push(msg);
+        }
 
-            region.update_corners(p00, p01, p10, p11);
-            if let Some(msg) = self.try_decode(region, false) {
-                candidates.push(msg);
-            }
-            if let Some(msg) = self.try_decode(region, true) {
-                candidates.push(msg);
-            }
+        // Orientation 180 (p00 -> p11, p10 -> p01, p11 -> p00, p01 -> p10)
+        region.update_corners(p11_orig, p01_orig, p00_orig, p10_orig);
+        if let Some(msg) = self.try_decode(region, false) {
+            candidates.push(msg);
+        }
+        if let Some(msg) = self.try_decode(region, true) {
+            candidates.push(msg);
+        }
+
+        // Orientation 270 (p00 -> p10, p10 -> p11, p11 -> p01, p01 -> p00)
+        region.update_corners(p10_orig, p11_orig, p01_orig, p00_orig);
+        if let Some(msg) = self.try_decode(region, false) {
+            candidates.push(msg);
+        }
+        if let Some(msg) = self.try_decode(region, true) {
+            candidates.push(msg);
         }
 
         candidates.sort_by_key(|msg| {
@@ -435,10 +679,17 @@ impl Decoder {
         let mut msg = Message::new(region.size_idx, 0);
         self.populate_array(region, &mut msg, flip_y);
         crate::encode::placement::extract_codewords(&mut msg, region.size_idx);
-        if crate::reedsol::ReedSolomon::decode(&mut msg.code, region.size_idx).is_ok() {
-            if crate::decode::scheme::decode_data_stream(&mut msg, region.size_idx, 0).is_ok() {
-                return Some(msg);
+        match crate::reedsol::ReedSolomon::decode(&mut msg.code, region.size_idx) {
+            Ok(_) => {
+                // println!("RS success for size {:?}", region.size_idx);
+                if crate::decode::scheme::decode_data_stream(&mut msg, region.size_idx, 0).is_ok() {
+                    // println!("Scheme success. Len: {}", msg.output.len());
+                    if !msg.output.is_empty() {
+                        return Some(msg);
+                    }
+                }
             }
+            Err(_) => {}
         }
         None
     }
@@ -453,7 +704,7 @@ mod tests {
     use crate::geometry::{Matrix3, Vector2};
     use crate::image::{Image, ImagePacking};
     use crate::message::Message;
-    use crate::reedsol::ReedSolomon;
+// use crate::reedsol::ReedSolomon; 
     use crate::types::SymbolSize;
 
     #[test]

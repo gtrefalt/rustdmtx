@@ -89,9 +89,6 @@ impl Encoder {
         println!("  Symbol Rows: {}", symbol_rows);
         println!("  Symbol Cols: {}", symbol_cols);
 
-        let p00_x = self.margin_size;
-        let p00_y = self.margin_size;
-        let p10_x = self.margin_size + symbol_cols * self.module_size; // Wait, p10 is (MaxCol, 0)? No.
                                                                        // Let's define corners in Image Pixel Coords (0,0 is Top-Left usually in output png).
                                                                        // My Image struct uses 0,0 Bottom-Left logic internally?
                                                                        // "r=0 is bottom".

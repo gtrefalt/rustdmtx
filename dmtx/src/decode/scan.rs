@@ -50,11 +50,20 @@ impl ScanGrid {
             max_extent = max_extent * 2 + 1;
         }
 
+        // This makes scan extremely sparse for small images if not tuned.
+        // For 90x90, max_extent might be 127.
+        // x_offset = -18.
+        // level 1: extent 127. jump 128. center=63.
+        // level 2: extent 63. jump 64. centers 31, 95.
+        // level 3: extent 31. jump 32. centers 15, 47, 79.
+        // ...
+        // We need to ensure we hit the L-finder.
+
         let x_offset = x_min + (width - max_extent) / 2;
         let y_offset = y_min + (height - max_extent) / 2;
 
-        let _min_extent = 1 << (opts.scan_gap.max(1) - 1);
-        let min_extent = 1 << (opts.scan_gap.max(1) - 1);
+        // let _min_extent = 1 << (opts.scan_gap.max(1) - 1);
+        let min_extent = 1 << (opts.scan_gap.max(1) - 1); // e.g., 1 for gap 1
 
         let mut grid = Self {
             min_extent,

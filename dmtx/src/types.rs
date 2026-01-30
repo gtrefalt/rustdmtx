@@ -13,6 +13,13 @@ pub enum Scheme {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolShape {
+    Auto = -1,
+    Square = 0,
+    Rect = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolSize {
     RectAuto = -3,
     SquareAuto = -2,
@@ -47,6 +54,49 @@ pub enum SymbolSize {
     Rect12x36,
     Rect16x36,
     Rect16x48,
+}
+
+impl TryFrom<i32> for SymbolSize {
+    type Error = (); // Or a more specific error type
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            -3 => Ok(SymbolSize::RectAuto),
+            -2 => Ok(SymbolSize::SquareAuto),
+            -1 => Ok(SymbolSize::ShapeAuto),
+            0 => Ok(SymbolSize::Square10),
+            1 => Ok(SymbolSize::Square12),
+            2 => Ok(SymbolSize::Square14),
+            3 => Ok(SymbolSize::Square16),
+            4 => Ok(SymbolSize::Square18),
+            5 => Ok(SymbolSize::Square20),
+            6 => Ok(SymbolSize::Square22),
+            7 => Ok(SymbolSize::Square24),
+            8 => Ok(SymbolSize::Square26),
+            9 => Ok(SymbolSize::Square32),
+            10 => Ok(SymbolSize::Square36),
+            11 => Ok(SymbolSize::Square40),
+            12 => Ok(SymbolSize::Square44),
+            13 => Ok(SymbolSize::Square48),
+            14 => Ok(SymbolSize::Square52),
+            15 => Ok(SymbolSize::Square64),
+            16 => Ok(SymbolSize::Square72),
+            17 => Ok(SymbolSize::Square80),
+            18 => Ok(SymbolSize::Square88),
+            19 => Ok(SymbolSize::Square96),
+            20 => Ok(SymbolSize::Square104),
+            21 => Ok(SymbolSize::Square120),
+            22 => Ok(SymbolSize::Square132),
+            23 => Ok(SymbolSize::Square144),
+            24 => Ok(SymbolSize::Rect8x18),
+            25 => Ok(SymbolSize::Rect8x32),
+            26 => Ok(SymbolSize::Rect12x26),
+            27 => Ok(SymbolSize::Rect12x36),
+            28 => Ok(SymbolSize::Rect16x36),
+            29 => Ok(SymbolSize::Rect16x48),
+            _ => Err(()), // Invalid value
+        }
+    }
 }
 
 impl SymbolSize {
@@ -364,6 +414,18 @@ pub enum Direction {
     Right = 1 << 3,
 }
 
+impl Direction {
+    pub fn from_i32(val: i32) -> Self {
+        match val {
+            1 => Direction::Up,
+            2 => Direction::Left,
+            4 => Direction::Down,
+            8 => Direction::Right,
+            _ => Direction::None,
+        }
+    }
+}
+
 bitflags::bitflags! {
     pub struct DirectionFlags: u8 {
         const NONE = 0;
@@ -375,6 +437,41 @@ bitflags::bitflags! {
         const VERTICAL = Self::UP.bits() | Self::DOWN.bits();
         const RIGHT_UP = Self::RIGHT.bits() | Self::UP.bits();
         const LEFT_DOWN = Self::LEFT.bits() | Self::DOWN.bits();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolAttribute {
+    SymbolRows,
+    SymbolCols,
+    MappingMatrixRows,
+    MappingMatrixCols,
+    DataWords,
+    EccWords,
+    TotalWords,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top = 0x01 << 0,
+    Bottom = 0x01 << 1,
+    Left = 0x01 << 2,
+    Right = 0x01 << 3,
+}
+
+pub fn get_symbol_attribute(attrib: SymbolAttribute, size_idx: SymbolSize) -> i32 {
+    match attrib {
+        SymbolAttribute::SymbolRows => size_idx.symbol_rows(),
+        SymbolAttribute::SymbolCols => size_idx.symbol_cols(),
+        SymbolAttribute::MappingMatrixRows => {
+            size_idx.data_region_rows() * size_idx.vert_data_regions()
+        }
+        SymbolAttribute::MappingMatrixCols => {
+            size_idx.data_region_cols() * size_idx.horiz_data_regions()
+        }
+        SymbolAttribute::DataWords => size_idx.symbol_data_words(),
+        SymbolAttribute::EccWords => size_idx.block_error_words(), // This is actually block_error_words
+        SymbolAttribute::TotalWords => size_idx.symbol_data_words() + size_idx.block_error_words(),
     }
 }
 

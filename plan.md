@@ -1,7 +1,7 @@
 # rustdmtx Development Plan
 
 ## Goal
-Create a production-grade, pure Rust rewrite of `libdmtx` (Data Matrix barcode library) with a compatible CLI.
+Create a production-grade, pure Rust rewrite of `libdmtx` (Data Matrix barcode library) with a compatible CLI. The reference C implementation is in `libdmtx` folder! Check there for implementation details when re-implementing the functions.
 
 ## Workspace Structure
 - **Workspace Root**: `rustdmtx/`

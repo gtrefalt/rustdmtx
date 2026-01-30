@@ -65,6 +65,15 @@ This project aims to be a pure Rust port of the `libdmtx` library for reading an
     *   Visualizes detected region coordinates.
     *   Iterates through potential decoding candidates.
 
+## Recent Progress (January 2026)
+
+Work has begun on porting the Hough Transform logic from `dmtxregion.c` to `dmtx/src/decode/region.rs` to replace the simple `trail_blaze` heuristic.
+
+*   **Data Structures**: The `Region` struct has been updated to include the `hough` and `hough_devn` accumulator arrays required for the transform. The `Region::new` constructor was updated to initialize these arrays.
+*   **`find_best_solid_line` Porting**: A new function, `find_best_solid_line`, has been added to `region.rs`. The initial (and most critical) part of the C logic has been ported: the function now iterates through a chain of edge pixels and correctly populates the `hough` accumulator array.
+
+This lays the groundwork for completing the line-fitting logic, which is the next step toward robust barcode detection.
+
 ## Current Status & How to Help
 
 ### Verification & Comparison
